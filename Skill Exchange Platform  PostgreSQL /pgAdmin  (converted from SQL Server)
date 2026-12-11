@@ -1,0 +1,1474 @@
+/*
+ Skill Exchange Platform
+ PostgreSQL / pgAdmin  (converted from SQL Server)
+
+ IMPORTANT:
+ - Requires PostgreSQL 13 or newer (uses gen_random_uuid() and sha256()).
+ - Run this script in a NEW, EMPTY database using pgAdmin > Query Tool (F5).
+ - Do not rerun it in the same database because objects already exist.
+ - Demo account password for all five sample users: Demo@123
+ - Stored procedures that returned a value in SQL Server are FUNCTIONS here
+   (call with SELECT). Procedures that returned nothing are PROCEDURES
+   (call with CALL).
+*/
+
+/* =========================================================
+   1. TABLES
+   ========================================================= */
+
+CREATE TABLE users (
+    user_id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    full_name VARCHAR(100) NOT NULL,
+    email VARCHAR(150) NOT NULL UNIQUE,
+    email_normalized VARCHAR(150) GENERATED ALWAYS AS (LOWER(email)) STORED,
+    password_hash VARCHAR(255) NOT NULL,
+    bio TEXT NULL,
+    location VARCHAR(150) NULL,
+    created_at TIMESTAMP(0) DEFAULT LOCALTIMESTAMP(0),
+    account_status VARCHAR(20) DEFAULT 'active',
+    CONSTRAINT ck_users_account_status
+        CHECK (account_status IN ('active','inactive','suspended'))
+);
+
+CREATE TABLE skills (
+    skill_id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    skill_name VARCHAR(100) NOT NULL UNIQUE,
+    category VARCHAR(100) NOT NULL,
+    description TEXT NULL
+);
+
+CREATE TABLE user_skills (
+    user_id BIGINT NOT NULL,
+    skill_id BIGINT NOT NULL,
+    proficiency_level VARCHAR(30) NOT NULL,
+    description TEXT NULL,
+    created_at TIMESTAMP(0) DEFAULT LOCALTIMESTAMP(0),
+
+    CONSTRAINT pk_user_skills PRIMARY KEY (user_id, skill_id),
+
+    CONSTRAINT fk_userskills_users FOREIGN KEY (user_id)
+        REFERENCES users(user_id) ON DELETE CASCADE,
+
+    CONSTRAINT fk_userskills_skills FOREIGN KEY (skill_id)
+        REFERENCES skills(skill_id),
+
+    CONSTRAINT ck_userskills_level CHECK
+        (proficiency_level IN ('beginner','intermediate','advanced','expert'))
+);
+
+CREATE TABLE wanted_skills (
+    user_id BIGINT NOT NULL,
+    skill_id BIGINT NOT NULL,
+    desired_level VARCHAR(30) DEFAULT 'beginner',
+    created_at TIMESTAMP(0) DEFAULT LOCALTIMESTAMP(0),
+
+    CONSTRAINT pk_wanted_skills PRIMARY KEY (user_id, skill_id),
+
+    CONSTRAINT fk_wantedskills_users FOREIGN KEY (user_id)
+        REFERENCES users(user_id) ON DELETE CASCADE,
+
+    CONSTRAINT fk_wantedskills_skills FOREIGN KEY (skill_id)
+        REFERENCES skills(skill_id),
+
+    CONSTRAINT ck_wantedskills_level CHECK
+        (desired_level IN ('beginner','intermediate','advanced'))
+);
+
+CREATE TABLE exchange_requests (
+    request_id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    requester_id BIGINT NOT NULL,
+    recipient_id BIGINT NOT NULL,
+    exchange_type VARCHAR(10) NOT NULL,
+    requested_skill_id BIGINT NOT NULL,
+    offered_skill_id BIGINT NULL,
+    credit_amount DECIMAL(10,2) NULL,
+    request_status VARCHAR(20) DEFAULT 'pending',
+    created_at TIMESTAMP(0) DEFAULT LOCALTIMESTAMP(0),
+    updated_at TIMESTAMP(0) DEFAULT LOCALTIMESTAMP(0),
+
+    FOREIGN KEY (requester_id) REFERENCES users(user_id),
+    FOREIGN KEY (recipient_id) REFERENCES users(user_id),
+    FOREIGN KEY (requested_skill_id) REFERENCES skills(skill_id),
+    FOREIGN KEY (offered_skill_id) REFERENCES skills(skill_id),
+
+    CONSTRAINT ck_exchangerequests_different_users
+        CHECK (requester_id <> recipient_id),
+
+    CONSTRAINT ck_exchangerequests_type
+        CHECK (exchange_type IN ('DIRECT','CREDIT')),
+
+    CONSTRAINT ck_exchangerequests_status
+        CHECK (request_status IN
+        ('pending','accepted','rejected','cancelled','completed')),
+
+    CONSTRAINT ck_exchangerequests_exchange_details CHECK (
+        (exchange_type='DIRECT'
+         AND offered_skill_id IS NOT NULL
+         AND credit_amount IS NULL)
+        OR
+        (exchange_type='CREDIT'
+         AND offered_skill_id IS NULL
+         AND credit_amount IS NOT NULL
+         AND credit_amount > 0)
+    )
+);
+
+CREATE TABLE credit_accounts (
+    account_id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    user_id BIGINT NOT NULL UNIQUE,
+    balance DECIMAL(10,2) DEFAULT 0,
+    created_at TIMESTAMP(0) DEFAULT LOCALTIMESTAMP(0),
+    updated_at TIMESTAMP(0) DEFAULT LOCALTIMESTAMP(0),
+
+    FOREIGN KEY (user_id) REFERENCES users(user_id) ON DELETE CASCADE,
+
+    CONSTRAINT ck_creditaccounts_balance CHECK (balance >= 0)
+);
+
+CREATE TABLE credit_transactions (
+    transaction_id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    account_id BIGINT NOT NULL,
+    request_id BIGINT NULL,
+    transaction_type VARCHAR(10) NOT NULL,
+    amount DECIMAL(10,2) NOT NULL,
+    transaction_date TIMESTAMP(0) DEFAULT LOCALTIMESTAMP(0),
+    description TEXT NULL,
+
+    FOREIGN KEY (account_id)
+        REFERENCES credit_accounts(account_id),
+
+    FOREIGN KEY (request_id)
+        REFERENCES exchange_requests(request_id) ON DELETE SET NULL,
+
+    CONSTRAINT ck_credittransactions_type
+        CHECK (transaction_type IN ('EARN','SPEND')),
+
+    CONSTRAINT ck_credittransactions_amount CHECK (amount > 0)
+);
+
+CREATE TABLE sessions (
+    session_id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    request_id BIGINT NOT NULL,
+    teacher_id BIGINT NOT NULL,
+    learner_id BIGINT NOT NULL,
+    start_time TIMESTAMP(0) NOT NULL,
+    end_time TIMESTAMP(0) NOT NULL,
+    session_status VARCHAR(20) DEFAULT 'scheduled',
+    meeting_details TEXT NULL,
+    created_at TIMESTAMP(0) DEFAULT LOCALTIMESTAMP(0),
+
+    FOREIGN KEY (request_id)
+        REFERENCES exchange_requests(request_id) ON DELETE CASCADE,
+
+    FOREIGN KEY (teacher_id) REFERENCES users(user_id),
+    FOREIGN KEY (learner_id) REFERENCES users(user_id),
+
+    CONSTRAINT ck_sessions_different_users CHECK (teacher_id <> learner_id),
+    CONSTRAINT ck_sessions_time CHECK (end_time > start_time),
+
+    CONSTRAINT ck_sessions_status CHECK
+        (session_status IN ('scheduled','completed','cancelled','rescheduled'))
+);
+
+CREATE TABLE conversations (
+    conversation_id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    request_id BIGINT NOT NULL UNIQUE,
+    created_at TIMESTAMP(0) DEFAULT LOCALTIMESTAMP(0),
+
+    FOREIGN KEY (request_id)
+        REFERENCES exchange_requests(request_id) ON DELETE CASCADE
+);
+
+CREATE TABLE messages (
+    message_id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    conversation_id BIGINT NOT NULL,
+    sender_id BIGINT NOT NULL,
+    message_text TEXT NOT NULL,
+    sent_at TIMESTAMP(0) DEFAULT LOCALTIMESTAMP(0),
+    read_at TIMESTAMP(0) NULL,
+
+    FOREIGN KEY (conversation_id)
+        REFERENCES conversations(conversation_id) ON DELETE CASCADE,
+
+    FOREIGN KEY (sender_id) REFERENCES users(user_id),
+
+    CONSTRAINT ck_messages_not_empty
+        CHECK (LENGTH(BTRIM(message_text)) > 0),
+
+    CONSTRAINT ck_messages_read_at
+        CHECK (read_at IS NULL OR read_at >= sent_at)
+);
+
+CREATE TABLE reviews (
+    review_id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    request_id BIGINT NOT NULL,
+    reviewer_id BIGINT NOT NULL,
+    reviewed_user_id BIGINT NOT NULL,
+    rating SMALLINT NOT NULL,
+    comment TEXT NULL,
+    created_at TIMESTAMP(0) DEFAULT LOCALTIMESTAMP(0),
+
+    FOREIGN KEY (request_id)
+        REFERENCES exchange_requests(request_id) ON DELETE CASCADE,
+
+    FOREIGN KEY (reviewer_id) REFERENCES users(user_id),
+    FOREIGN KEY (reviewed_user_id) REFERENCES users(user_id),
+
+    CONSTRAINT uq_reviews_request_reviewer
+        UNIQUE (request_id, reviewer_id),
+
+    CONSTRAINT ck_reviews_rating CHECK (rating BETWEEN 1 AND 5),
+
+    CONSTRAINT ck_reviews_different_users
+        CHECK (reviewer_id <> reviewed_user_id)
+);
+
+
+/* =========================================================
+   2. INDEXES
+   ========================================================= */
+
+CREATE INDEX ix_users_account_status_name
+    ON users(account_status, full_name);
+
+CREATE INDEX ix_skills_category
+    ON skills(category);
+
+CREATE INDEX ix_userskills_skill_user
+    ON user_skills(skill_id, user_id)
+    INCLUDE (proficiency_level);
+
+CREATE INDEX ix_wantedskills_skill_user
+    ON wanted_skills(skill_id, user_id);
+
+CREATE INDEX ix_exchangerequests_requester_created
+    ON exchange_requests(requester_id, created_at DESC);
+
+CREATE INDEX ix_exchangerequests_recipient_status
+    ON exchange_requests(recipient_id, request_status, created_at DESC);
+
+CREATE INDEX ix_credittransactions_account_date
+    ON credit_transactions(account_id, transaction_date DESC);
+
+CREATE INDEX ix_sessions_teacher_start
+    ON sessions(teacher_id, start_time);
+
+CREATE INDEX ix_sessions_learner_start
+    ON sessions(learner_id, start_time);
+
+CREATE INDEX ix_messages_conversation_sent
+    ON messages(conversation_id, sent_at);
+
+CREATE INDEX ix_reviews_reviewed_user
+    ON reviews(reviewed_user_id);
+
+
+/* =========================================================
+   3. TRIGGERS
+   (PostgreSQL: a trigger function + a trigger that calls it)
+   ========================================================= */
+
+/* Validate exchange requests */
+CREATE FUNCTION fn_validate_exchange_request()
+RETURNS trigger
+LANGUAGE plpgsql
+AS $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1
+        FROM user_skills us
+        WHERE us.user_id = NEW.recipient_id
+          AND us.skill_id = NEW.requested_skill_id
+    ) THEN
+        RAISE EXCEPTION 'Recipient does not offer the requested skill.'
+            USING ERRCODE = '51001';
+    END IF;
+
+    IF NEW.exchange_type = 'DIRECT' AND NOT EXISTS (
+        SELECT 1
+        FROM user_skills us
+        WHERE us.user_id = NEW.requester_id
+          AND us.skill_id = NEW.offered_skill_id
+    ) THEN
+        RAISE EXCEPTION 'Requester does not offer the skill proposed in return.'
+            USING ERRCODE = '51002';
+    END IF;
+
+    RETURN NULL;
+END;
+$$;
+
+CREATE TRIGGER trg_validate_exchange_request
+AFTER INSERT OR UPDATE ON exchange_requests
+FOR EACH ROW EXECUTE FUNCTION fn_validate_exchange_request();
+
+
+/* Validate sessions */
+CREATE FUNCTION fn_validate_session()
+RETURNS trigger
+LANGUAGE plpgsql
+AS $$
+DECLARE
+    v_er exchange_requests%ROWTYPE;
+BEGIN
+    SELECT * INTO v_er
+    FROM exchange_requests er
+    WHERE er.request_id = NEW.request_id;
+
+    IF NOT FOUND OR v_er.request_status <> 'accepted' THEN
+        RAISE EXCEPTION 'A session can only be created for an accepted exchange request.'
+            USING ERRCODE = '51003';
+    END IF;
+
+    IF NOT (
+        (NEW.teacher_id = v_er.requester_id AND NEW.learner_id = v_er.recipient_id)
+        OR
+        (NEW.teacher_id = v_er.recipient_id AND NEW.learner_id = v_er.requester_id)
+    ) THEN
+        RAISE EXCEPTION 'Session participants must belong to the exchange.'
+            USING ERRCODE = '51004';
+    END IF;
+
+    IF v_er.exchange_type = 'CREDIT'
+       AND NOT (NEW.teacher_id = v_er.recipient_id
+                AND NEW.learner_id = v_er.requester_id) THEN
+        RAISE EXCEPTION 'For a credit exchange, the recipient teaches the requester.'
+            USING ERRCODE = '51005';
+    END IF;
+
+    RETURN NULL;
+END;
+$$;
+
+CREATE TRIGGER trg_validate_session
+AFTER INSERT OR UPDATE ON sessions
+FOR EACH ROW EXECUTE FUNCTION fn_validate_session();
+
+
+/* Validate message sender */
+CREATE FUNCTION fn_validate_message_sender()
+RETURNS trigger
+LANGUAGE plpgsql
+AS $$
+DECLARE
+    v_requester BIGINT;
+    v_recipient BIGINT;
+BEGIN
+    SELECT er.requester_id, er.recipient_id
+    INTO v_requester, v_recipient
+    FROM conversations c
+    JOIN exchange_requests er ON er.request_id = c.request_id
+    WHERE c.conversation_id = NEW.conversation_id;
+
+    IF NOT FOUND OR NEW.sender_id NOT IN (v_requester, v_recipient) THEN
+        RAISE EXCEPTION 'Only participants can send messages.'
+            USING ERRCODE = '51006';
+    END IF;
+
+    RETURN NULL;
+END;
+$$;
+
+CREATE TRIGGER trg_validate_message_sender
+AFTER INSERT OR UPDATE ON messages
+FOR EACH ROW EXECUTE FUNCTION fn_validate_message_sender();
+
+
+/* Validate reviews */
+CREATE FUNCTION fn_validate_review()
+RETURNS trigger
+LANGUAGE plpgsql
+AS $$
+DECLARE
+    v_er exchange_requests%ROWTYPE;
+BEGIN
+    SELECT * INTO v_er
+    FROM exchange_requests er
+    WHERE er.request_id = NEW.request_id;
+
+    IF NOT FOUND OR v_er.request_status <> 'completed' THEN
+        RAISE EXCEPTION 'A review can only be submitted after completion.'
+            USING ERRCODE = '51007';
+    END IF;
+
+    IF NOT (
+        (NEW.reviewer_id = v_er.requester_id AND NEW.reviewed_user_id = v_er.recipient_id)
+        OR
+        (NEW.reviewer_id = v_er.recipient_id AND NEW.reviewed_user_id = v_er.requester_id)
+    ) THEN
+        RAISE EXCEPTION 'Reviews must be between exchange participants.'
+            USING ERRCODE = '51008';
+    END IF;
+
+    RETURN NULL;
+END;
+$$;
+
+CREATE TRIGGER trg_validate_review
+AFTER INSERT OR UPDATE ON reviews
+FOR EACH ROW EXECUTE FUNCTION fn_validate_review();
+
+
+/* Apply credit transactions to account balances.
+   The account row is locked (FOR UPDATE) while the balance is validated. */
+CREATE FUNCTION fn_apply_credit_transaction()
+RETURNS trigger
+LANGUAGE plpgsql
+AS $$
+DECLARE
+    v_delta   NUMERIC(38,2);
+    v_balance NUMERIC(38,2);
+BEGIN
+    v_delta := CASE WHEN NEW.transaction_type = 'EARN'
+                    THEN NEW.amount
+                    ELSE -NEW.amount
+               END;
+
+    SELECT ca.balance
+    INTO v_balance
+    FROM credit_accounts ca
+    WHERE ca.account_id = NEW.account_id
+    FOR UPDATE;
+
+    IF COALESCE(v_balance, 0) + v_delta < 0 THEN
+        RAISE EXCEPTION 'Insufficient credit balance.'
+            USING ERRCODE = '51009';
+    END IF;
+
+    UPDATE credit_accounts
+    SET balance = COALESCE(balance, 0) + v_delta,
+        updated_at = LOCALTIMESTAMP(0)
+    WHERE account_id = NEW.account_id;
+
+    RETURN NULL;
+END;
+$$;
+
+CREATE TRIGGER trg_apply_credit_transaction
+AFTER INSERT ON credit_transactions
+FOR EACH ROW EXECUTE FUNCTION fn_apply_credit_transaction();
+
+
+/* =========================================================
+   4. VIEWS
+   ========================================================= */
+
+/* Display users and their credit balances */
+CREATE VIEW vw_user_credit_balances
+AS
+SELECT
+    u.user_id,
+    u.full_name,
+    u.email,
+    ca.account_id,
+    ca.balance
+FROM users u
+JOIN credit_accounts ca
+    ON ca.user_id = u.user_id;
+
+
+/* Display complete exchange request information */
+CREATE VIEW vw_exchange_details
+AS
+SELECT
+    er.request_id,
+    er.exchange_type,
+    er.request_status,
+    requester.full_name AS requester_name,
+    recipient.full_name AS recipient_name,
+    requested.skill_name AS requested_skill,
+    offered.skill_name AS offered_skill,
+    er.credit_amount,
+    er.created_at
+FROM exchange_requests er
+JOIN users requester
+    ON requester.user_id = er.requester_id
+JOIN users recipient
+    ON recipient.user_id = er.recipient_id
+JOIN skills requested
+    ON requested.skill_id = er.requested_skill_id
+LEFT JOIN skills offered
+    ON offered.skill_id = er.offered_skill_id;
+
+
+/* Find users who can teach skills wanted by other users */
+CREATE VIEW vw_user_skill_matches
+AS
+SELECT
+    ws.user_id AS learner_id,
+    learner.full_name AS learner_name,
+    ws.skill_id,
+    s.skill_name,
+    us.user_id AS teacher_id,
+    teacher.full_name AS teacher_name,
+    us.proficiency_level
+FROM wanted_skills ws
+JOIN skills s
+    ON s.skill_id = ws.skill_id
+JOIN user_skills us
+    ON us.skill_id = ws.skill_id
+JOIN users learner
+    ON learner.user_id = ws.user_id
+JOIN users teacher
+    ON teacher.user_id = us.user_id
+WHERE ws.user_id <> us.user_id
+  AND teacher.account_status = 'active'
+  AND learner.account_status = 'active';
+
+
+/* Display exchange history for each participant */
+CREATE VIEW vw_user_exchange_history
+AS
+SELECT
+    er.request_id,
+    er.requester_id AS user_id,
+    recipient.full_name AS other_participant,
+    er.exchange_type,
+    er.request_status,
+    er.created_at,
+    er.updated_at
+FROM exchange_requests er
+JOIN users recipient
+    ON recipient.user_id = er.recipient_id
+
+UNION ALL
+
+SELECT
+    er.request_id,
+    er.recipient_id AS user_id,
+    requester.full_name AS other_participant,
+    er.exchange_type,
+    er.request_status,
+    er.created_at,
+    er.updated_at
+FROM exchange_requests er
+JOIN users requester
+    ON requester.user_id = er.requester_id;
+
+
+/* Display session history */
+CREATE VIEW vw_user_session_history
+AS
+SELECT
+    s.session_id,
+    s.request_id,
+    s.teacher_id,
+    teacher.full_name AS teacher_name,
+    s.learner_id,
+    learner.full_name AS learner_name,
+    s.start_time,
+    s.end_time,
+    s.session_status
+FROM sessions s
+JOIN users teacher
+    ON teacher.user_id = s.teacher_id
+JOIN users learner
+    ON learner.user_id = s.learner_id;
+
+
+/* Display credit transactions */
+CREATE VIEW vw_credit_transaction_history
+AS
+SELECT
+    ct.transaction_id,
+    ca.user_id,
+    ct.request_id,
+    ct.transaction_type,
+    ct.amount,
+    ct.transaction_date,
+    ct.description
+FROM credit_transactions ct
+JOIN credit_accounts ca
+    ON ca.account_id = ct.account_id;
+
+
+/* =========================================================
+   5. FUNCTION
+   ========================================================= */
+
+CREATE FUNCTION has_sufficient_credits
+(
+    p_user_id BIGINT,
+    p_amount DECIMAL(10,2)
+)
+RETURNS BOOLEAN
+LANGUAGE sql
+STABLE
+AS $$
+    SELECT EXISTS (
+        SELECT 1
+        FROM credit_accounts ca
+        WHERE ca.user_id = p_user_id
+          AND p_amount > 0
+          AND ca.balance >= p_amount
+    );
+$$;
+
+
+/* =========================================================
+   6. STORED PROCEDURES / FUNCTIONS
+   ========================================================= */
+
+/* FR-01: Register user  ->  SELECT register_user(...);  returns new user_id */
+CREATE FUNCTION register_user
+(
+    p_full_name VARCHAR,
+    p_email VARCHAR,
+    p_password TEXT,
+    p_bio TEXT DEFAULT NULL,
+    p_location VARCHAR DEFAULT NULL
+)
+RETURNS BIGINT
+LANGUAGE plpgsql
+AS $$
+DECLARE
+    v_salt VARCHAR(36);
+    v_hash TEXT;
+    v_new_user_id BIGINT;
+BEGIN
+    IF p_full_name IS NULL OR LENGTH(BTRIM(p_full_name)) = 0 THEN
+        RAISE EXCEPTION 'Full name is required.' USING ERRCODE = '51101';
+    END IF;
+
+    IF p_email IS NULL OR LENGTH(BTRIM(p_email)) = 0 THEN
+        RAISE EXCEPTION 'Email is required.' USING ERRCODE = '51102';
+    END IF;
+
+    IF p_password IS NULL OR LENGTH(p_password) = 0 THEN
+        RAISE EXCEPTION 'Password is required.' USING ERRCODE = '51103';
+    END IF;
+
+    IF EXISTS (
+        SELECT 1
+        FROM users u
+        WHERE LOWER(u.email) = LOWER(BTRIM(p_email))
+    ) THEN
+        RAISE EXCEPTION 'Email already exists.' USING ERRCODE = '51104';
+    END IF;
+
+    v_salt := gen_random_uuid()::TEXT;
+    v_hash := UPPER(ENCODE(SHA256(CONVERT_TO(v_salt || p_password, 'UTF8')), 'hex'));
+
+    INSERT INTO users (full_name, email, password_hash, bio, location)
+    VALUES (
+        BTRIM(p_full_name),
+        LOWER(BTRIM(p_email)),
+        v_salt || ':' || v_hash,
+        p_bio,
+        p_location
+    )
+    RETURNING user_id INTO v_new_user_id;
+
+    INSERT INTO credit_accounts (user_id)
+    VALUES (v_new_user_id);
+
+    RETURN v_new_user_id;
+END;
+$$;
+
+
+/* FR-02: Login user -> SELECT * FROM authenticate_user('email','password'); */
+CREATE FUNCTION authenticate_user
+(
+    p_email VARCHAR,
+    p_password TEXT
+)
+RETURNS TABLE (user_id BIGINT, full_name VARCHAR)
+LANGUAGE sql
+STABLE
+AS $$
+    SELECT u.user_id, u.full_name
+    FROM users u
+    WHERE LOWER(u.email) = LOWER(BTRIM(p_email))
+      AND u.account_status = 'active'
+      AND SPLIT_PART(u.password_hash, ':', 2) =
+          UPPER(ENCODE(
+              SHA256(CONVERT_TO(SPLIT_PART(u.password_hash, ':', 1) || p_password, 'UTF8')),
+              'hex'))
+$$;
+
+
+/* FR-03: Update user profile  ->  CALL update_user_profile(...); */
+CREATE PROCEDURE update_user_profile
+(
+    p_user_id BIGINT,
+    p_full_name VARCHAR,
+    p_bio TEXT,
+    p_location VARCHAR
+)
+LANGUAGE plpgsql
+AS $$
+BEGIN
+    UPDATE users
+    SET full_name = p_full_name,
+        bio = p_bio,
+        location = p_location
+    WHERE user_id = p_user_id;
+
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'User does not exist.' USING ERRCODE = '51105';
+    END IF;
+END;
+$$;
+
+
+/* FR-06: Add user skill */
+CREATE PROCEDURE add_user_skill
+(
+    p_user_id BIGINT,
+    p_skill_id BIGINT,
+    p_proficiency_level VARCHAR,
+    p_description TEXT DEFAULT NULL
+)
+LANGUAGE plpgsql
+AS $$
+BEGIN
+    INSERT INTO user_skills
+        (user_id, skill_id, proficiency_level, description)
+    VALUES
+        (p_user_id, p_skill_id, p_proficiency_level, p_description);
+END;
+$$;
+
+
+/* FR-09: Update user skill */
+CREATE PROCEDURE update_user_skill
+(
+    p_user_id BIGINT,
+    p_skill_id BIGINT,
+    p_proficiency_level VARCHAR,
+    p_description TEXT
+)
+LANGUAGE plpgsql
+AS $$
+BEGIN
+    UPDATE user_skills
+    SET proficiency_level = p_proficiency_level,
+        description = p_description
+    WHERE user_id = p_user_id
+      AND skill_id = p_skill_id;
+
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'User skill record does not exist.' USING ERRCODE = '51106';
+    END IF;
+END;
+$$;
+
+
+/* FR-07: Set wanted skill (insert or update) */
+CREATE PROCEDURE set_wanted_skill
+(
+    p_user_id BIGINT,
+    p_skill_id BIGINT,
+    p_desired_level VARCHAR DEFAULT 'beginner'
+)
+LANGUAGE plpgsql
+AS $$
+BEGIN
+    INSERT INTO wanted_skills (user_id, skill_id, desired_level)
+    VALUES (p_user_id, p_skill_id, p_desired_level)
+    ON CONFLICT (user_id, skill_id)
+    DO UPDATE SET desired_level = EXCLUDED.desired_level;
+END;
+$$;
+
+
+/* FR-08: Add skill -> returns new skill_id */
+CREATE FUNCTION add_skill
+(
+    p_skill_name VARCHAR,
+    p_category VARCHAR,
+    p_description TEXT DEFAULT NULL
+)
+RETURNS BIGINT
+LANGUAGE plpgsql
+AS $$
+DECLARE
+    v_skill_id BIGINT;
+BEGIN
+    INSERT INTO skills (skill_name, category, description)
+    VALUES (BTRIM(p_skill_name), BTRIM(p_category), p_description)
+    RETURNING skill_id INTO v_skill_id;
+
+    RETURN v_skill_id;
+END;
+$$;
+
+
+/* FR-09: Update skill */
+CREATE PROCEDURE update_skill
+(
+    p_skill_id BIGINT,
+    p_skill_name VARCHAR,
+    p_category VARCHAR,
+    p_description TEXT
+)
+LANGUAGE plpgsql
+AS $$
+BEGIN
+    UPDATE skills
+    SET skill_name = p_skill_name,
+        category = p_category,
+        description = p_description
+    WHERE skill_id = p_skill_id;
+
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'Skill does not exist.' USING ERRCODE = '51107';
+    END IF;
+END;
+$$;
+
+
+/* FR-10: Search skills  (ILIKE = case-insensitive, like SQL Server default) */
+CREATE FUNCTION search_skills (p_search_text TEXT)
+RETURNS TABLE (skill_id BIGINT, skill_name VARCHAR, category VARCHAR, description TEXT)
+LANGUAGE sql
+STABLE
+AS $$
+    SELECT s.skill_id, s.skill_name, s.category, s.description
+    FROM skills s
+    WHERE s.skill_name ILIKE '%' || COALESCE(p_search_text, '') || '%'
+       OR s.category   ILIKE '%' || COALESCE(p_search_text, '') || '%'
+    ORDER BY s.skill_name
+$$;
+
+
+/* FR-11: Search users */
+CREATE FUNCTION search_users (p_search_text TEXT)
+RETURNS TABLE (user_id BIGINT, full_name VARCHAR, location VARCHAR, bio TEXT)
+LANGUAGE sql
+STABLE
+AS $$
+    SELECT u.user_id, u.full_name, u.location, u.bio
+    FROM users u
+    WHERE u.account_status = 'active'
+      AND (
+          u.full_name ILIKE '%' || COALESCE(p_search_text, '') || '%'
+          OR u.location ILIKE '%' || COALESCE(p_search_text, '') || '%'
+      )
+    ORDER BY u.full_name
+$$;
+
+
+/* FR-12: Search users offering a skill */
+CREATE FUNCTION search_users_offering_skill (p_skill_id BIGINT)
+RETURNS TABLE (user_id BIGINT, full_name VARCHAR, proficiency_level VARCHAR, description TEXT)
+LANGUAGE sql
+STABLE
+AS $$
+    SELECT u.user_id, u.full_name, us.proficiency_level, us.description
+    FROM user_skills us
+    JOIN users u
+        ON u.user_id = us.user_id
+    WHERE us.skill_id = p_skill_id
+      AND u.account_status = 'active'
+    ORDER BY u.full_name
+$$;
+
+
+/* FR-13: Skill matching is implemented in vw_user_skill_matches. */
+
+
+/* FR-14, FR-15, FR-16: Create exchange request -> returns request_id */
+CREATE FUNCTION create_exchange_request
+(
+    p_requester_id BIGINT,
+    p_recipient_id BIGINT,
+    p_exchange_type VARCHAR,
+    p_requested_skill_id BIGINT,
+    p_offered_skill_id BIGINT DEFAULT NULL,
+    p_credit_amount DECIMAL(10,2) DEFAULT NULL
+)
+RETURNS BIGINT
+LANGUAGE plpgsql
+AS $$
+DECLARE
+    v_request_id BIGINT;
+BEGIN
+    INSERT INTO exchange_requests
+        (requester_id, recipient_id, exchange_type,
+         requested_skill_id, offered_skill_id, credit_amount)
+    VALUES
+        (p_requester_id, p_recipient_id, p_exchange_type,
+         p_requested_skill_id, p_offered_skill_id, p_credit_amount)
+    RETURNING request_id INTO v_request_id;
+
+    RETURN v_request_id;
+END;
+$$;
+
+
+/* FR-17, FR-19: Accept or reject exchange request */
+CREATE PROCEDURE respond_to_exchange_request
+(
+    p_request_id BIGINT,
+    p_recipient_id BIGINT,
+    p_decision VARCHAR
+)
+LANGUAGE plpgsql
+AS $$
+BEGIN
+    IF p_decision NOT IN ('accept','reject') THEN
+        RAISE EXCEPTION 'Decision must be accept or reject.' USING ERRCODE = '51108';
+    END IF;
+
+    UPDATE exchange_requests
+    SET request_status = CASE WHEN p_decision = 'accept'
+                              THEN 'accepted'
+                              ELSE 'rejected'
+                         END,
+        updated_at = LOCALTIMESTAMP(0)
+    WHERE request_id = p_request_id
+      AND recipient_id = p_recipient_id
+      AND request_status = 'pending';
+
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'Request not found, not pending, or user is not its recipient.'
+            USING ERRCODE = '51109';
+    END IF;
+END;
+$$;
+
+
+/* FR-18: Cancel exchange request */
+CREATE PROCEDURE cancel_exchange_request
+(
+    p_request_id BIGINT,
+    p_requester_id BIGINT
+)
+LANGUAGE plpgsql
+AS $$
+BEGIN
+    UPDATE exchange_requests
+    SET request_status = 'cancelled',
+        updated_at = LOCALTIMESTAMP(0)
+    WHERE request_id = p_request_id
+      AND requester_id = p_requester_id
+      AND request_status = 'pending';
+
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'Only the requester can cancel a pending request.'
+            USING ERRCODE = '51110';
+    END IF;
+END;
+$$;
+
+
+/* FR-21, FR-22, FR-23: Record credit transaction -> returns transaction_id */
+CREATE FUNCTION record_credit_transaction
+(
+    p_user_id BIGINT,
+    p_transaction_type VARCHAR,
+    p_amount DECIMAL(10,2),
+    p_request_id BIGINT DEFAULT NULL,
+    p_description TEXT DEFAULT NULL
+)
+RETURNS BIGINT
+LANGUAGE plpgsql
+AS $$
+DECLARE
+    v_account_id BIGINT;
+    v_transaction_id BIGINT;
+BEGIN
+    SELECT ca.account_id
+    INTO v_account_id
+    FROM credit_accounts ca
+    WHERE ca.user_id = p_user_id;
+
+    IF v_account_id IS NULL THEN
+        RAISE EXCEPTION 'Credit account does not exist for this user.'
+            USING ERRCODE = '51111';
+    END IF;
+
+    INSERT INTO credit_transactions
+        (account_id, request_id, transaction_type, amount, description)
+    VALUES
+        (v_account_id, p_request_id, p_transaction_type, p_amount, p_description)
+    RETURNING transaction_id INTO v_transaction_id;
+
+    RETURN v_transaction_id;
+END;
+$$;
+
+
+/* FR-24: Check available credits -> SELECT check_available_credits(1, 20); */
+CREATE FUNCTION check_available_credits
+(
+    p_user_id BIGINT,
+    p_amount DECIMAL(10,2)
+)
+RETURNS BOOLEAN
+LANGUAGE sql
+STABLE
+AS $$
+    SELECT has_sufficient_credits(p_user_id, p_amount);
+$$;
+
+
+/* FR-25, FR-26: Schedule session -> returns session_id */
+CREATE FUNCTION schedule_session
+(
+    p_request_id BIGINT,
+    p_teacher_id BIGINT,
+    p_learner_id BIGINT,
+    p_start_time TIMESTAMP,
+    p_end_time TIMESTAMP,
+    p_meeting_details TEXT DEFAULT NULL
+)
+RETURNS BIGINT
+LANGUAGE plpgsql
+AS $$
+DECLARE
+    v_session_id BIGINT;
+BEGIN
+    INSERT INTO sessions
+        (request_id, teacher_id, learner_id, start_time,
+         end_time, meeting_details)
+    VALUES
+        (p_request_id, p_teacher_id, p_learner_id,
+         p_start_time, p_end_time, p_meeting_details)
+    RETURNING session_id INTO v_session_id;
+
+    RETURN v_session_id;
+END;
+$$;
+
+
+/* FR-27, FR-28: Reschedule session */
+CREATE PROCEDURE reschedule_session
+(
+    p_session_id BIGINT,
+    p_user_id BIGINT,
+    p_new_start_time TIMESTAMP,
+    p_new_end_time TIMESTAMP
+)
+LANGUAGE plpgsql
+AS $$
+BEGIN
+    UPDATE sessions
+    SET start_time = p_new_start_time,
+        end_time = p_new_end_time,
+        session_status = 'rescheduled'
+    WHERE session_id = p_session_id
+      AND p_user_id IN (teacher_id, learner_id)
+      AND session_status IN ('scheduled','rescheduled');
+
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'Session not found, not eligible for rescheduling, or user is not a participant.'
+            USING ERRCODE = '51112';
+    END IF;
+END;
+$$;
+
+
+/* FR-27, FR-28: Cancel session */
+CREATE PROCEDURE cancel_session
+(
+    p_session_id BIGINT,
+    p_user_id BIGINT
+)
+LANGUAGE plpgsql
+AS $$
+BEGIN
+    UPDATE sessions
+    SET session_status = 'cancelled'
+    WHERE session_id = p_session_id
+      AND p_user_id IN (teacher_id, learner_id)
+      AND session_status IN ('scheduled','rescheduled');
+
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'Session not found, not eligible for cancellation, or user is not a participant.'
+            USING ERRCODE = '51113';
+    END IF;
+END;
+$$;
+
+
+/* FR-29, FR-30, FR-31: Send exchange message -> returns message_id */
+CREATE FUNCTION send_exchange_message
+(
+    p_request_id BIGINT,
+    p_sender_id BIGINT,
+    p_message_text TEXT
+)
+RETURNS BIGINT
+LANGUAGE plpgsql
+AS $$
+DECLARE
+    v_conversation_id BIGINT;
+    v_message_id BIGINT;
+BEGIN
+    /* Create the conversation if it does not exist yet (safe under concurrency). */
+    INSERT INTO conversations (request_id)
+    VALUES (p_request_id)
+    ON CONFLICT (request_id) DO NOTHING;
+
+    SELECT c.conversation_id
+    INTO v_conversation_id
+    FROM conversations c
+    WHERE c.request_id = p_request_id;
+
+    INSERT INTO messages (conversation_id, sender_id, message_text)
+    VALUES (v_conversation_id, p_sender_id, p_message_text)
+    RETURNING message_id INTO v_message_id;
+
+    RETURN v_message_id;
+END;
+$$;
+
+
+/* FR-32, FR-33, FR-34, FR-35: Submit review -> returns review_id */
+CREATE FUNCTION submit_review
+(
+    p_request_id BIGINT,
+    p_reviewer_id BIGINT,
+    p_reviewed_user_id BIGINT,
+    p_rating SMALLINT,
+    p_comment TEXT DEFAULT NULL
+)
+RETURNS BIGINT
+LANGUAGE plpgsql
+AS $$
+DECLARE
+    v_review_id BIGINT;
+BEGIN
+    INSERT INTO reviews
+        (request_id, reviewer_id, reviewed_user_id, rating, comment)
+    VALUES
+        (p_request_id, p_reviewer_id,
+         p_reviewed_user_id, p_rating, p_comment)
+    RETURNING review_id INTO v_review_id;
+
+    RETURN v_review_id;
+END;
+$$;
+
+
+/* Verify created objects */
+SELECT 'Tables' AS object_type, COUNT(*) AS object_count
+FROM information_schema.tables
+WHERE table_schema = 'public' AND table_type = 'BASE TABLE'
+
+UNION ALL
+
+SELECT 'Views', COUNT(*)
+FROM information_schema.views
+WHERE table_schema = 'public'
+
+UNION ALL
+
+SELECT 'Procedures', COUNT(*)
+FROM pg_proc p
+JOIN pg_namespace n ON n.oid = p.pronamespace
+WHERE n.nspname = 'public' AND p.prokind = 'p'
+
+UNION ALL
+
+SELECT 'Functions (incl. trigger functions)', COUNT(*)
+FROM pg_proc p
+JOIN pg_namespace n ON n.oid = p.pronamespace
+WHERE n.nspname = 'public' AND p.prokind = 'f';
+
+
+/* =========================================================
+   7. SAMPLE DATA
+   ========================================================= */
+
+DO $$
+BEGIN
+    IF EXISTS (SELECT 1 FROM users) THEN
+        RAISE EXCEPTION 'Sample data was not inserted because users is not empty.'
+            USING ERRCODE = '51200';
+    END IF;
+END;
+$$;
+
+BEGIN;
+
+/* 7.1 Users */
+INSERT INTO users
+    (full_name, email, password_hash, bio, location)
+VALUES
+('Ahmed Khaled','ahmed@example.com',
+ 'DEMO_PASSWORD_HASH_WILL_BE_SET_BELOW',
+ 'Interested in programming and databases.','Giza, Egypt'),
+
+('Sara Mohamed','sara@example.com',
+ 'DEMO_PASSWORD_HASH_WILL_BE_SET_BELOW',
+ 'Software developer who enjoys teaching Python.','Cairo, Egypt'),
+
+('Omar Ali','omar@example.com',
+ 'DEMO_PASSWORD_HASH_WILL_BE_SET_BELOW',
+ 'UI/UX designer learning database development.','Alexandria, Egypt'),
+
+('Mona Hassan','mona@example.com',
+ 'DEMO_PASSWORD_HASH_WILL_BE_SET_BELOW',
+ 'Data enthusiast and Excel user.','Giza, Egypt'),
+
+('Youssef Adel','youssef@example.com',
+ 'DEMO_PASSWORD_HASH_WILL_BE_SET_BELOW',
+ 'Interested in languages and mobile apps.','Cairo, Egypt');
+
+/* Demo login password for all five users: Demo@123 */
+UPDATE users
+SET password_hash = 'SKILL_EXCHANGE_DEMO_SALT:' ||
+    UPPER(ENCODE(
+        SHA256(CONVERT_TO('SKILL_EXCHANGE_DEMO_SALT' || 'Demo@123', 'UTF8')),
+        'hex'));
+
+/* 7.2 Skills */
+INSERT INTO skills
+    (skill_name, category, description)
+VALUES
+('C++','Programming','C++ fundamentals and problem solving.'),
+('Python','Programming','Python programming and scripting.'),
+('SQL','Database','SQL queries and database design.'),
+('Flutter','Mobile Development','Cross-platform mobile applications.'),
+('UI/UX Design','Design','User interface and user experience design.'),
+('Graphic Design','Design','Creating visual designs and graphics.'),
+('Microsoft Excel','Productivity','Spreadsheets, formulas, and reports.'),
+('English','Languages','English conversation and writing.');
+
+
+/* 7.3 Skills users can teach */
+INSERT INTO user_skills
+    (user_id, skill_id, proficiency_level, description)
+VALUES
+(1,1,'intermediate','Can teach C++ basics.'),
+(1,3,'beginner','Can explain basic SQL queries.'),
+(2,2,'advanced','Can teach Python.'),
+(2,4,'intermediate','Can help build Flutter interfaces.'),
+(3,5,'advanced','Can teach UI/UX design.'),
+(3,6,'intermediate','Can teach graphic design.'),
+(4,3,'intermediate','Can teach SQL joins.'),
+(4,7,'advanced','Can teach Excel formulas.'),
+(5,8,'advanced','Can teach English.'),
+(5,1,'beginner','Can help beginners learn C++.');
+
+
+/* 7.4 Skills users want to learn */
+INSERT INTO wanted_skills
+    (user_id, skill_id, desired_level)
+VALUES
+(1,2,'beginner'),
+(1,4,'beginner'),
+(2,1,'intermediate'),
+(2,3,'beginner'),
+(3,3,'intermediate'),
+(3,8,'beginner'),
+(4,5,'beginner'),
+(4,2,'intermediate'),
+(5,4,'beginner'),
+(5,6,'beginner');
+
+
+/* 7.5 Exchange requests */
+
+-- Direct exchange
+INSERT INTO exchange_requests
+    (requester_id, recipient_id, exchange_type,
+     requested_skill_id, offered_skill_id, request_status)
+VALUES
+    (1,2,'DIRECT',2,1,'accepted');
+
+-- Credit exchange
+INSERT INTO exchange_requests
+    (requester_id, recipient_id, exchange_type,
+     requested_skill_id, offered_skill_id,
+     credit_amount, request_status)
+VALUES
+    (3,4,'CREDIT',3,NULL,20.00,'accepted');
+
+-- Completed exchange
+INSERT INTO exchange_requests
+    (requester_id, recipient_id, exchange_type,
+     requested_skill_id, offered_skill_id, request_status)
+VALUES
+    (5,3,'DIRECT',5,8,'completed');
+
+-- Pending exchange
+INSERT INTO exchange_requests
+    (requester_id, recipient_id, exchange_type,
+     requested_skill_id, offered_skill_id, request_status)
+VALUES
+    (1,5,'DIRECT',8,1,'pending');
+
+
+/* 7.6 Credit accounts */
+INSERT INTO credit_accounts (user_id, balance)
+VALUES
+(1,0),(2,0),(3,0),(4,0),(5,0);
+
+-- Initial credits
+INSERT INTO credit_transactions
+    (account_id, transaction_type, amount, description)
+SELECT
+    account_id,
+    'EARN',
+    100.00,
+    'Initial demo credits'
+FROM credit_accounts;
+
+-- Spend credits
+INSERT INTO credit_transactions
+    (account_id, request_id, transaction_type, amount, description)
+SELECT
+    account_id,
+    2,
+    'SPEND',
+    20.00,
+    'Credits used for SQL learning exchange'
+FROM credit_accounts
+WHERE user_id = 3;
+
+
+/* 7.7 Sessions */
+INSERT INTO sessions
+    (request_id, teacher_id, learner_id,
+     start_time, end_time, session_status, meeting_details)
+VALUES
+(1,2,1,
+ TIMESTAMP '2026-12-15 16:00:00',
+ TIMESTAMP '2026-12-15 17:00:00',
+ 'scheduled','Online session: Python basics.'),
+
+(2,4,3,
+ TIMESTAMP '2026-12-16 18:00:00',
+ TIMESTAMP '2026-12-16 19:00:00',
+ 'scheduled','Online session: SQL joins.');
+
+
+/* 7.8 Conversations */
+INSERT INTO conversations (request_id)
+VALUES (1),(2),(4);
+
+
+/* 7.9 Chat messages */
+INSERT INTO messages
+    (conversation_id, sender_id, message_text, sent_at, read_at)
+SELECT
+    conversation_id,
+    1,
+    'Hi Sara, I want to learn Python and can help with C++.',
+    TIMESTAMP '2026-12-10 10:00:00',
+    TIMESTAMP '2026-12-10 10:05:00'
+FROM conversations
+WHERE request_id = 1;
+
+INSERT INTO messages
+    (conversation_id, sender_id, message_text, sent_at)
+SELECT
+    conversation_id,
+    2,
+    'That sounds good. Let us schedule our first session.',
+    TIMESTAMP '2026-12-10 10:10:00'
+FROM conversations
+WHERE request_id = 1;
+
+INSERT INTO messages
+    (conversation_id, sender_id, message_text, sent_at)
+SELECT
+    conversation_id,
+    3,
+    'I would like to learn SQL using credits.',
+    TIMESTAMP '2026-12-10 11:00:00'
+FROM conversations
+WHERE request_id = 2;
+
+INSERT INTO messages
+    (conversation_id, sender_id, message_text, sent_at)
+SELECT
+    conversation_id,
+    4,
+    'Your request is accepted. We can start with SQL joins.',
+    TIMESTAMP '2026-12-10 11:15:00'
+FROM conversations
+WHERE request_id = 2;
+
+
+/* 7.10 Reviews */
+INSERT INTO reviews
+    (request_id, reviewer_id, reviewed_user_id, rating, comment)
+VALUES
+(3,5,3,5,'Very helpful design session.'),
+(3,3,5,4,'Great exchange and good communication.');
+
+COMMIT;
+
+
+/* =========================================================
+   8. DISPLAY ALL TABLE DATA
+   (pgAdmin shows only the LAST result in a multi-statement run.
+    Highlight a single SELECT and press F5 to see each one.)
+   ========================================================= */
+
+SELECT * FROM users ORDER BY user_id;
+SELECT * FROM skills ORDER BY skill_id;
+SELECT * FROM user_skills ORDER BY user_id, skill_id;
+SELECT * FROM wanted_skills ORDER BY user_id, skill_id;
+SELECT * FROM exchange_requests ORDER BY request_id;
+SELECT * FROM credit_accounts ORDER BY user_id;
+SELECT * FROM credit_transactions ORDER BY transaction_id;
+SELECT * FROM sessions ORDER BY session_id;
+SELECT * FROM conversations ORDER BY conversation_id;
+SELECT * FROM messages ORDER BY message_id;
+SELECT * FROM reviews ORDER BY review_id;
+
+
+/* =========================================================
+   9. REPORTS AND TEST QUERIES
+   ========================================================= */
+
+-- 1. Available teacher/learner matches
+SELECT *
+FROM vw_user_skill_matches
+ORDER BY skill_name, learner_name;
+
+-- 2. Exchange request report
+SELECT *
+FROM vw_exchange_details
+ORDER BY request_id;
+
+-- 3. Credit balance report
+SELECT *
+FROM vw_user_credit_balances
+ORDER BY user_id;
+
+-- 4. Sessions with participant names
+SELECT *
+FROM vw_user_session_history
+ORDER BY start_time;
+
+-- 5. Full chat history with sender names
+SELECT
+    c.request_id,
+    u.full_name AS sender_name,
+    m.message_text,
+    m.sent_at,
+    m.read_at
+FROM messages m
+JOIN conversations c
+    ON c.conversation_id = m.conversation_id
+JOIN users u
+    ON u.user_id = m.sender_id
+ORDER BY m.sent_at;
+
+-- 6. Average rating received by each user
+SELECT
+    u.user_id,
+    u.full_name,
+    CAST(
+        AVG(CAST(r.rating AS DECIMAL(4,2)))
+        AS DECIMAL(4,2)
+    ) AS average_rating,
+    COUNT(r.review_id) AS reviews_count
+FROM users u
+LEFT JOIN reviews r
+    ON r.reviewed_user_id = u.user_id
+GROUP BY u.user_id, u.full_name
+ORDER BY u.user_id;
+
+-- 7. Quick test of the converted routines (optional)
+-- SELECT * FROM authenticate_user('ahmed@example.com', 'Demo@123');
+-- SELECT check_available_credits(1, 50);
+-- SELECT * FROM search_skills('prog');
